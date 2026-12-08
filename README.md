@@ -1,153 +1,189 @@
-# MSDF Atlas Generator Server
+# MSDF Atlas Generator Backend
 
-This server provides an API endpoint to generate MSDF (Multi-channel Signed Distance Field) atlas fonts using the msdf-atlas-gen tool. It accepts font files and configuration parameters, processes them, and returns the generated atlas files.
+HTTP API for generating MTSDF `.arfont` (Artery Font) atlases with `msdf-atlas-gen`.
+
+Before calling `msdf-atlas-gen`, a Python pre-step (`gpos_to_kern.py`) unwraps `.woff`/`.woff2` uploads, instantiates optional variable font axes, and flattens OpenType `GPOS` kerning pairs into a legacy TrueType `kern` (version 0, format 0) table so FreeType's `FT_Get_Kerning` preserves foundry kerning in the generated `.arfont`. Fonts that already carry a legacy `kern` table or have no `GPOS` kerning are passed through unchanged (after container unwrapping / axis instantiation when needed). If the pre-step fails for any reason, the service logs the error and falls back to the original upload with `kerning.pairs = 0`.
 
 ## Prerequisites
 
-- Node.js (v14 or higher)
-- msdf-atlas-gen binary in the server root directory
-- Write permissions for the `uploads` and `output` directories
+- Node.js 18+
+- Python 3.9+ with `requirements.txt` (`fonttools`, `brotli`)
+- `msdf-atlas-gen` executable (`msdf-atlas-gen-linux` / `msdf-atlas-gen-macos`, or `MSDF_BINARY`)
 
-## Setup
+## Local Setup
 
-1. Install dependencies:
+1. Install Node dependencies:
    ```bash
-   npm install
+   pnpm install
+   # or: npm install
    ```
 
-2. Create required directories:
+2. Create a Python virtual environment and install the kerning pre-step dependencies:
    ```bash
-   mkdir uploads
-   mkdir output
+   python3 -m venv .venv
+   .venv/bin/pip install -r requirements.txt
    ```
 
-3. Ensure the msdf-atlas-gen binary has execution permissions:
+3. Start the server:
    ```bash
-   chmod +x msdf-atlas-gen
+   PYTHON_PATH="$PWD/.venv/bin/python" npm start
    ```
 
-## API Endpoints
+4. Run the test suite:
+   ```bash
+   PYTHON_PATH="$PWD/.venv/bin/python" npm test
+   ```
 
-### POST /api/generate
+## API
 
-Generates an MSDF atlas from a provided font file.
+### `POST /api/generate`
 
-#### Request
-- Method: `POST`
-- Content-Type: `multipart/form-data`
+Generates an MTSDF `.arfont` atlas from an uploaded font file.
 
-#### Parameters
+- **Content-Type:** `multipart/form-data`
+- **Maximum upload size:** 10 MB
 
-| Field | Type | Description |
-|-------|------|-------------|
-| file | File (.ttf/.otf) | The font file to process |
-| glyphsOption | string | 'allGlyphs' or 'selectedGlyphs' |
-| selectedGlyphs | string | (Optional) Specific glyphs to include |
-| size | number | Font size in pixels |
-| pxRange | number | Distance field range in pixels |
-| ... | ... | Other msdf-atlas-gen parameters |
+#### Form Fields
 
-#### Response
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `file` | File (`.ttf`, `.otf`, `.woff`, `.woff2`) | Yes | — | Source font file (max 10 MB). |
+| `size` | number | No | `32` | Glyph em size in pixels. Clamped to `[8, 256]`. |
+| `pxRange` | number | No | `2` | SDF pixel range. Clamped to `[1, 32]`. |
+| `glyphsOption` | string | No | `"ascii"` | `"ascii"` (printable ASCII `0x20..0x7E`), `"allGlyphs"`, or `"selectedGlyphs"`. |
+| `selectedGlyphs` | string | When `glyphsOption="selectedGlyphs"` | — | Literal characters to include (or bracketed Unicode ranges like `[32, 126]`). Max 4096 characters, no control characters. |
+| `axes` | string | No | — | Comma-separated variable font axis coordinates, validated against `^([a-zA-Z]{4}=-?\d+(\.\d+)?)(,[a-zA-Z]{4}=-?\d+(\.\d+)?)*$` (e.g. `wght=500,slnt=0`). Ignored for static fonts. |
+
+#### Success Response (`200 OK`)
 
 ```json
 {
   "success": true,
   "message": "Atlas generated successfully",
   "output": {
-    "font": "http://localhost:9090/output/font-name-atlas.arfont",
-    "image": "http://localhost:9090/output/font-name-atlas.png",
-    "json": "http://localhost:9090/output/font-name-atlas.json"
+    "font": "https://msdf.kansei.graphics/output/MyFont-a1b2c3d4e5f6-atlas.arfont"
+  },
+  "kerning": {
+    "pairs": 766,
+    "source": "gpos"
+  },
+  "config": {
+    "size": 64,
+    "pxRange": 2,
+    "glyphsOption": "ascii"
   }
 }
 ```
 
-## Directory Structure
+- `kerning.source` is `"gpos"` (extracted from `GPOS`), `"kern"` (preserved existing legacy `kern`), `"none"` (font has no kerning pairs), or `"fallback"` (pre-step failed; includes `kerning.reason` and `kerning.pairs: 0`).
+- Generated `.arfont` files are served under `GET /output/<filename>` and deleted automatically 15 seconds after generation.
 
-```
-server/
-├── index.mjs          # Main server file
-├── msdf-atlas-gen     # Binary executable
-├── uploads/           # Temporary storage for uploaded fonts
-├── output/           # Generated atlas files
-└── README.md         # This file
-```
+#### Error Responses
 
-## Error Handling
+All errors return JSON `{ "error": "..." }`:
 
-The server includes error handling for:
-- Invalid file types
-- Missing required parameters
-- msdf-atlas-gen execution errors
-- File system operations
-
-## Development
-
-Start the server in development mode:
-
-```bash
-npm run dev
-```
-
-The server will run on port 9090 by default.
+- `400 Bad Request` — missing file, unsupported file type/header, or invalid field values (`size`, `pxRange`, `axes`, `glyphsOption`, `selectedGlyphs`).
+- `413 Payload Too Large` — upload exceeds 10 MB.
+- `503 Service Unavailable` — concurrency queue is full (includes `Retry-After`).
+- `504 Gateway Timeout` — atlas generation exceeded `JOB_TIMEOUT_MS`.
+- `500 Internal Server Error` — `msdf-atlas-gen` failed to process the font.
 
 ## Environment Variables
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| PORT | 9090 | Server port number |
+| `PORT` | `9090` | Listening port. |
+| `HOST` | *(all interfaces)* | Bind address (set `127.0.0.1` behind nginx). |
+| `PYTHON_PATH` | `python3` | Python executable used for `gpos_to_kern.py`. |
+| `MSDF_BINARY` | platform bundled binary | Override path to the `msdf-atlas-gen` binary. |
+| `CORS_ORIGIN` | `https://msdf.kansei.graphics` | Allowed `Access-Control-Allow-Origin` value. |
+| `JOB_TIMEOUT_MS` | `60000` | Maximum runtime for `msdf-atlas-gen` before killing the child process. |
+| `PRESTEP_TIMEOUT_MS` | `30000` | Maximum runtime for `gpos_to_kern.py`. |
+| `MAX_QUEUE_SIZE` | `4` | Max queued requests behind the 1 active job (`503` beyond this). |
+| `OUTPUT_CLEANUP_MS` | `15000` | Retention time for generated `.arfont` files in `output/`. |
+| `UPLOADS_DIR` | `./uploads` | Directory for temporary upload staging. |
+| `OUTPUT_DIR` | `./output` | Directory for generated `.arfont` files. |
 
-## Notes
+## Security & Resource Limits
 
-- Uploaded files are stored temporarily in the `uploads` directory
-- Generated files are served statically from the `output` directory
-- The server automatically handles CORS for localhost development
+- Subprocesses are invoked via `execFile` with explicit argument arrays (no shell).
+- Client filenames are never written to disk or passed to commands; uploads use UUID filenames and output names derive from a sanitized ASCII base plus a random suffix.
+- Uploaded files and per-job temporary directories are removed immediately after each job completes or fails; generated `.arfont` files are removed after 15 seconds.
+- Concurrency is strictly limited to 1 active job with a bounded queue (`503` when saturated) and child timeouts that kill stalled processes.
+- Request bodies are never logged.
 
-## MSDF Atlas Gen Parameters
+## Deployment (systemd + nginx)
 
-The server supports all standard msdf-atlas-gen parameters. Here are the most common ones:
+PM2 is not needed; use the bundled systemd unit in [`deploy/msdf-backend.service`](deploy/msdf-backend.service).
 
-| Parameter | Description | Default |
-|-----------|-------------|---------|
-| size | Font size in pixels | 32 |
-| pxRange | Distance field range in pixels | 2 |
-| format | Output format (png) | png |
-| type | Atlas type (msdf, sdf, psdf) | msdf |
+1. Create a dedicated unprivileged system user:
+   ```bash
+   sudo useradd --system --no-create-home --shell /usr/sbin/nologin msdf
+   ```
 
-For a complete list of parameters, refer to the msdf-atlas-gen documentation.
+2. Install the repository to `/opt/msdf-atlas-gen-backend`, install Node dependencies, and create the Python virtual environment:
+   ```bash
+   sudo mkdir -p /opt/msdf-atlas-gen-backend
+   # Copy or clone the repo into /opt/msdf-atlas-gen-backend, then:
+   cd /opt/msdf-atlas-gen-backend
+   sudo pnpm install --prod --frozen-lockfile # or: sudo npm install --omit=dev
+   sudo python3 -m venv /opt/msdf-atlas-gen-backend/.venv
+   sudo /opt/msdf-atlas-gen-backend/.venv/bin/pip install --no-cache-dir -r /opt/msdf-atlas-gen-backend/requirements.txt
+   ```
 
-## Security Considerations
+3. Prepare runtime directories and permissions (the systemd unit runs with `ProtectSystem=strict` and only grants write access to `uploads/` and `output/`):
+   ```bash
+   sudo mkdir -p /opt/msdf-atlas-gen-backend/uploads /opt/msdf-atlas-gen-backend/output
+   sudo chown -R root:msdf /opt/msdf-atlas-gen-backend
+   sudo chown msdf:msdf /opt/msdf-atlas-gen-backend/uploads /opt/msdf-atlas-gen-backend/output
+   sudo chmod 750 /opt/msdf-atlas-gen-backend/uploads /opt/msdf-atlas-gen-backend/output
+   sudo chmod 755 /opt/msdf-atlas-gen-backend/msdf-atlas-gen-linux /opt/msdf-atlas-gen-backend/gpos_to_kern.py
+   ```
 
-- The server only accepts .ttf and .otf files
-- File size limits are enforced through multer configuration
-- Output directory is protected from directory traversal attacks
-- CORS is configured for local development only
+4. Create the environment file from the example:
+   ```bash
+   sudo mkdir -p /etc/msdf-backend
+   sudo cp /opt/msdf-atlas-gen-backend/deploy/msdf-backend.env.example /etc/msdf-backend/msdf-backend.env
+   sudo chown root:msdf /etc/msdf-backend/msdf-backend.env
+   sudo chmod 640 /etc/msdf-backend/msdf-backend.env
+   ```
 
-## Error Responses
+5. Install and enable the systemd service (verify `which node` matches `ExecStart=/usr/bin/node`; avoid a Node binary inside `/root` or `/home` since `ProtectHome=true` is enabled):
+   ```bash
+   sudo cp /opt/msdf-atlas-gen-backend/deploy/msdf-backend.service /etc/systemd/system/msdf-backend.service
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now msdf-backend.service
+   sudo systemctl status msdf-backend.service
+   ```
 
-```json
-{
-  "error": "Error message description"
+### Nginx Reverse Proxy Expectations
+
+Front the service with nginx terminating TLS for `msdf.kansei.graphics` and proxying to `http://127.0.0.1:9090`:
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name msdf.kansei.graphics;
+
+    # TLS configuration managed by your certificate setup
+
+    # Slightly above the 10 MB application upload cap
+    client_max_body_size 11m;
+
+    location / {
+        proxy_pass http://127.0.0.1:9090;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+
+        # Exceed JOB_TIMEOUT_MS (60s) + queue wait headroom
+        proxy_read_timeout 90s;
+        proxy_send_timeout 90s;
+    }
 }
 ```
 
-Common error status codes:
-- 400: Bad Request (invalid parameters or file type)
-- 500: Internal Server Error (processing failed)
-
-## Contributing
-
-1. Fork the repository
-2. Create your feature branch
-3. Commit your changes
-4. Push to the branch
-5. Create a new Pull Request
-
 ## License
 
-This project is licensed under the MIT License - see the LICENSE file for details.
-
-## Acknowledgments
-
-- msdf-atlas-gen tool creators
-- Express.js framework
-- Multer file upload middleware
+MIT
