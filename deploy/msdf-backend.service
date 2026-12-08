@@ -1,0 +1,43 @@
+[Unit]
+Description=MSDF Atlas Generator Backend
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=msdf
+Group=msdf
+WorkingDirectory=/opt/msdf-atlas-gen-backend
+EnvironmentFile=-/etc/msdf-backend/msdf-backend.env
+Environment=NODE_ENV=production
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/node /opt/msdf-atlas-gen-backend/index.mjs
+Restart=on-failure
+RestartSec=5
+
+# Resource limits sized for a 1 GB RAM host
+MemoryHigh=512M
+MemoryMax=768M
+TasksMax=64
+LimitNOFILE=4096
+
+# Sandboxing
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/opt/msdf-atlas-gen-backend/uploads /opt/msdf-atlas-gen-backend/output
+UMask=0027
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=msdf-backend
+
+[Install]
+WantedBy=multi-user.target
